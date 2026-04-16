@@ -1,0 +1,433 @@
+#!/home/rachit/venv/bin/python
+
+import argparse
+import os
+import subprocess
+import networkx as nx
+import pulp
+import tkinter as tk
+from tkinter import simpledialog
+import math
+
+# ==========================================
+# 1. INTERACTIVE TKINTER GUI
+# ==========================================
+
+class InteractiveGraphBuilder:
+    def __init__(self, master):
+        self.master = master
+        self.master.title("Draw Graph (Close window when done)")
+        
+        self.canvas = tk.Canvas(master, width=800, height=600, bg='white')
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        
+        self.nodes = {}  # node_id -> (x, y)
+        self.edges = {}  # (u, v) -> weight, where u < v
+        self.node_radius = 15
+        self.node_counter = 1
+        
+        self.selected_node = None
+        
+        self.canvas.bind("<Button-1>", self.on_canvas_click)
+        
+        btn_frame = tk.Frame(master)
+        btn_frame.pack(fill=tk.X, pady=5)
+        tk.Button(btn_frame, text="Finish Drawing & Proceed to STDIN", command=self.master.quit, font=("Arial", 12, "bold")).pack()
+        
+        self.redraw_all()
+
+    def get_node_at(self, x, y):
+        for node_id, (nx, ny) in self.nodes.items():
+            if math.hypot(nx - x, ny - y) <= self.node_radius:
+                return node_id
+        return None
+
+    def on_canvas_click(self, event):
+        clicked_node = self.get_node_at(event.x, event.y)
+        
+        if clicked_node:
+            if self.selected_node is None:
+                # Select first node
+                self.selected_node = clicked_node
+                self.redraw_all()
+            else:
+                # Connect or Edit Edge
+                if self.selected_node != clicked_node:
+                    u = min(self.selected_node, clicked_node)
+                    v = max(self.selected_node, clicked_node)
+                    
+                    if (u, v) in self.edges:
+                        # Edge already exists, ask to update weight
+                        current_weight = self.edges[(u, v)]
+                        new_weight = simpledialog.askfloat("Edit Edge Weight", 
+                                                           f"Enter new weight for edge ({u}, {v}):", 
+                                                           minvalue=0.0, initialvalue=current_weight)
+                        if new_weight is not None:
+                            self.edges[(u, v)] = new_weight
+                    else:
+                        # New edge, default weight is 1.0
+                        self.edges[(u, v)] = 1.0
+                
+                # Deselect after action
+                self.selected_node = None
+                self.redraw_all()
+        else:
+            # Clicked empty space
+            if self.selected_node is not None:
+                self.selected_node = None
+                self.redraw_all()
+            else:    
+                node_id = self.node_counter
+                self.nodes[node_id] = (event.x, event.y)
+                self.node_counter += 1
+                self.redraw_all()
+
+    def redraw_all(self):
+        self.canvas.delete("all")
+        
+        # Instructions
+        instructions = (
+            "Instructions:\n"
+            "1. Click empty space to add a node (Node 1 is Root).\n"
+            "2. Click two nodes sequentially to add an edge (Default weight: 1).\n"
+            "3. Click the same two nodes again to EDIT their edge weight."
+        )
+        self.canvas.create_text(10, 10, anchor="nw", text=instructions, fill="gray")
+        
+        # Draw Edges
+        for (u, v), weight in self.edges.items():
+            self.draw_edge(u, v, weight)
+            
+        # Draw Nodes
+        for node_id, (x, y) in self.nodes.items():
+            if node_id == self.selected_node:
+                color = "red"  # Highlight selected node
+            elif node_id == 1:
+                color = "lightcoral"  # Root node
+            else:
+                color = "lightblue"  # Standard node
+            self.draw_node(node_id, x, y, color)
+
+    def draw_node(self, node_id, x, y, color):
+        r = self.node_radius
+        tag = f"node_{node_id}"
+        self.canvas.create_oval(x-r, y-r, x+r, y+r, fill=color, tags=tag)
+        self.canvas.create_text(x, y, text=str(node_id), tags=tag)
+
+    def draw_edge(self, u, v, weight):
+        ux, uy = self.nodes[u]
+        vx, vy = self.nodes[v]
+        self.canvas.create_line(ux, uy, vx, vy, width=2)
+        mx, my = (ux + vx) / 2, (uy + vy) / 2
+        self.canvas.create_rectangle(mx-10, my-7, mx+10, my+7, fill="white", outline="")
+        self.canvas.create_text(mx, my, text=f"{weight:g}", fill="blue")
+
+def get_graph_interactively():
+    print("Opening canvas... (Check your taskbar if it doesn't pop to the front)")
+    root = tk.Tk()
+    app = InteractiveGraphBuilder(root)
+    root.mainloop() 
+    
+    n = len(app.nodes)
+    # Convert edge dict back to list of tuples for the solver
+    edges = [(u, v, w) for (u, v), w in app.edges.items()]
+    
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+        
+    return n, edges
+
+def get_demands_stdin():
+    demands = []
+    print("\n--- Graph Drawn Successfully ---")
+    print("Type 'done' or 'd' when finished.")
+    
+    while True:
+        # Added syntax directly into the input prompt
+        user_input = input("Demand (<node> <arrival> <deadline>) > ").strip().lower()
+        if user_input in ['done', 'd', '']:
+            break
+        
+        parts = user_input.split()
+        if len(parts) == 3:
+            try:
+                v, a, d = int(parts[0]), int(parts[1]), int(parts[2])
+                demands.append({"node": v, "arrival": a, "deadline": d})
+            except ValueError:
+                print("Invalid input. Please enter integers.")
+        else:
+            print("Invalid format. Expected 3 integers (e.g., '3 1 4').")
+            
+    while True:
+        title = input("Enter a title for this instance (mandatory) > ").strip()
+        if title:
+            break
+        print("Title is mandatory.")
+        
+    return demands, title
+
+# ==========================================
+# 2. LP SOLVER & TIKZ GENERATION
+# ==========================================
+
+def solve_lp(n, G, demands, integer_mode=False):
+    if not demands:
+        return {}, {}, [], 0.0 
+        
+    min_time = min(d["arrival"] for d in demands)
+    max_time = max(d["deadline"] for d in demands)
+    time_steps = list(range(min_time, max_time + 1))
+    
+    lp_name = "Time_Windowed_Steiner_ILP" if integer_mode else "Time_Windowed_Steiner_LP"
+    lp = pulp.LpProblem(lp_name, pulp.LpMinimize)
+    
+    var_cat = pulp.LpBinary if integer_mode else pulp.LpContinuous
+    
+    x = pulp.LpVariable.dicts("x", 
+                              [(tuple(sorted(e)), t) for e in G.edges() for t in time_steps], 
+                              lowBound=0, upBound=1, cat=var_cat)
+    
+    y = pulp.LpVariable.dicts("y", 
+                              [(j, t) for j in range(len(demands)) for t in time_steps], 
+                              lowBound=0, upBound=1, cat=var_cat)
+                              
+    lp += pulp.lpSum(G[u][v]['weight'] * x[(tuple(sorted((u,v))), t)] 
+                     for (u, v) in G.edges() for t in time_steps)
+                     
+    for j, d in enumerate(demands):
+        lp += pulp.lpSum(y[(j, t)] for t in range(d["arrival"], d["deadline"] + 1)) >= 1.0
+        for t in time_steps:
+            if t < d["arrival"] or t > d["deadline"]:
+                lp += y[(j, t)] == 0
+
+    TOLERANCE = 1e-4
+    iteration = 1
+    root_node = 1
+    
+    while True:
+        lp.solve(pulp.PULP_CBC_CMD(msg=False))
+        if pulp.LpStatus[lp.status] != "Optimal":
+            raise ValueError("LP did not solve to optimality!")
+            
+        violation_found = False
+        
+        for t in time_steps:
+            G_cap = nx.Graph()
+            for (u, v) in G.edges():
+                e_tuple = tuple(sorted((u,v)))
+                cap = max(0.0, pulp.value(x[(e_tuple, t)]) or 0.0)
+                G_cap.add_edge(u, v, capacity=cap)
+                
+            for j, d in enumerate(demands):
+                y_val = max(0.0, pulp.value(y[(j, t)]) or 0.0)
+                if y_val < TOLERANCE:
+                    continue 
+                
+                target = d["node"]
+                if target == root_node:
+                    continue
+                    
+                cut_val, (reachable, non_reachable) = nx.minimum_cut(G_cap, root_node, target, capacity="capacity")
+                
+                if cut_val < y_val - TOLERANCE:
+                    violation_found = True
+                    cut_edges = []
+                    for u in reachable:
+                        for v in G_cap.neighbors(u):
+                            if v in non_reachable:
+                                cut_edges.append(tuple(sorted((u,v))))
+                                
+                    lp += pulp.lpSum(x[(e, t)] for e in cut_edges) >= y[(j, t)]
+                    
+        if not violation_found:
+            break
+        iteration += 1
+
+    x_opt = {k: pulp.value(v) for k, v in x.items()}
+    y_opt = {k: pulp.value(v) for k, v in y.items()}
+    obj_val = pulp.value(lp.objective)
+    
+    return x_opt, y_opt, time_steps, obj_val
+
+def generate_tikz_graph(n, edges, draw_zeros=False, is_fractional=False, active_demand_nodes=None):
+    if active_demand_nodes is None:
+        active_demand_nodes = set()
+        
+    tikz = ["\\begin{center}", "\\begin{tikzpicture}[scale=1.5]"]
+    
+    for i in range(1, n + 1):
+        if i == 1:
+            color = "red!40"  
+        elif i in active_demand_nodes:
+            color = "blue!40" 
+        else:
+            color = "gray!20" 
+            
+        angle = 90 - (i - 1) * (360.0 / n)
+        tikz.append(f"\\node[draw, circle, fill={color}, minimum size=0.6cm, inner sep=1pt] ({i}) at ({angle}:2cm) {{{i}}};")
+        
+    for u, v, weight in edges:
+        if not draw_zeros and weight < 1e-4:
+            continue
+            
+        line_width = max(0.5, weight * 2.5) if is_fractional else 1.0
+        label = f"{int(weight)}" if weight == int(weight) else f"{weight:.2f}"
+        tikz.append(f"\\draw[line width={line_width}pt] ({u}) -- node[auto, font=\\scriptsize] {{{label}}} ({v});")
+        
+    tikz.append("\\end{tikzpicture}")
+    tikz.append("\\end{center}")
+    return "\n".join(tikz)
+
+def append_solution_to_latex(latex_doc, n, x_opt, y_opt, time_steps, demands):
+    for t in time_steps:
+        active_y = {j: val for (j, t_var), val in y_opt.items() if t_var == t and val > 1e-4}
+        active_x = {(u, v): val for ((u, v), t_var), val in x_opt.items() if t_var == t and val > 1e-4}
+        
+        if not active_y and not active_x:
+            continue 
+            
+        latex_doc.append(f"\\subsubsection*{{Time Step $t = {t}$}}")
+        
+        active_demand_nodes = set()
+        latex_doc.append("\\textbf{Demand Services ($y_{j,t} > 0$):}\\\\")
+        if active_y:
+            latex_doc.append("\\begin{itemize}")
+            for j, val in active_y.items():
+                d = demands[j]
+                active_demand_nodes.add(d['node'])
+                latex_doc.append(f"\\item Demand {j+1} (Node {d['node']}): $y_{{{j+1},{t}}} = {val:.3f}$")
+            latex_doc.append("\\end{itemize}")
+        else:
+            latex_doc.append("None\\\\")
+            
+        latex_doc.append("\\vspace{0.3cm}")
+        latex_doc.append("\\textbf{Edges ($x_{e,t} > 0$):}")
+        x_edges = [(u, v, val) for (u, v), val in active_x.items()]
+        latex_doc.append(generate_tikz_graph(n, x_edges, draw_zeros=False, is_fractional=True, active_demand_nodes=active_demand_nodes))
+
+def generate_latex(data, target_pdf_path):
+    latex_doc = [
+        "\\documentclass[12pt]{article}",
+        "\\usepackage{tikz}",
+        "\\usepackage{fullpage}",
+        "\\usepackage{amsmath}",
+        "\\begin{document}",
+        "\\title{Time-Windowed Steiner Tree LP Solutions}",
+        "\\date{}",
+        "\\maketitle"
+    ]
+    
+    section_title = data.get("title") or "Instance Analysis"
+    latex_doc.append(f"\\section*{{{section_title}}}")
+    
+    latex_doc.append("\\subsection*{Demands}")
+    demands = data["demands"]
+    if demands:
+        latex_doc.append("\\begin{itemize}")
+        for j, d in enumerate(demands):
+            latex_doc.append(f"\\item \\textbf{{Demand {j+1}:}} Target Node = {d['node']}, Time Window = $[{d['arrival']}, {d['deadline']}]$")
+        latex_doc.append("\\end{itemize}")
+    else:
+        latex_doc.append("No demands specified.\\\\")
+        
+    latex_doc.append("\\subsection*{Original Graph}")
+    n = data["n"]
+    orig_edges = data["orig_edges"]
+    latex_doc.append(generate_tikz_graph(n, orig_edges, draw_zeros=True, is_fractional=False))
+    
+    latex_doc.append(f"\\subsection*{{LP Solution (Cost: {data['obj_lp']:.2f})}}")
+    append_solution_to_latex(latex_doc, n, data["x_opt"], data["y_opt"], data["time_steps"], demands)
+        
+    latex_doc.append("\\end{document}")
+    
+    # Resolve paths
+    output_dir = os.path.dirname(os.path.abspath(target_pdf_path))
+    base_name = os.path.splitext(os.path.basename(target_pdf_path))[0]
+    tex_file_path = os.path.join(output_dir, f"{base_name}.tex")
+    
+    # Ensure directory exists
+    os.makedirs(output_dir, exist_ok=True)
+    
+    with open(tex_file_path, 'w') as f:
+        f.write("\n".join(latex_doc))
+        
+    print(f"\nLaTeX source written to: {tex_file_path}")
+    print("Attempting to compile PDF...")
+    
+    try:
+        # Added -interaction=nonstopmode and capture_output to prevent hanging
+        result = subprocess.run(
+            ["pdflatex", "-interaction=nonstopmode", f"-output-directory={output_dir}", tex_file_path], 
+            check=True, 
+            capture_output=True, 
+            text=True
+        )
+        print(f"PDF successfully generated at: {target_pdf_path}")
+    except FileNotFoundError:
+        print("Warning: 'pdflatex' command not found. Please compile the .tex file manually.")
+    except subprocess.CalledProcessError as e:
+        print("\n[!] WARNING: pdflatex encountered an error and could not generate the PDF.")
+        print(f"Check the log file at: {os.path.join(output_dir, base_name + '.log')}")
+        print("\n--- Last few lines of LaTeX output ---")
+        # Print the last 15 lines of the LaTeX output to easily see the error
+        print("\n".join(e.stdout.splitlines()[-15:]))
+        print("--------------------------------------")
+
+# ==========================================
+# 3. MAIN EXECUTION
+# ==========================================
+
+def main():
+    parser = argparse.ArgumentParser(description="Solve a single Time-Windowed Steiner LP visually.")
+    parser.add_argument("output_pdf", nargs="?", help="Target output path for the generated PDF (e.g., ./results/my_graph.pdf)")
+    args = parser.parse_args()
+
+    print("--- Time-Windowed Steiner Tree Solver ---")
+    n, orig_edges = get_graph_interactively()
+    
+    if n == 0:
+        print("No nodes drawn. Exiting.")
+        return
+        
+    demands, title = get_demands_stdin()
+    
+    if not demands:
+        print("No demands entered. Exiting.")
+        return
+
+    target_pdf = args.output_pdf
+    if target_pdf is None:
+        target_pdf = f"test/{title}.pdf"
+    if not target_pdf.endswith('.pdf'):
+        target_pdf += '.pdf'
+
+    # Initialize Graph
+    G = nx.Graph()
+    G.add_nodes_from(range(1, n + 1))
+    for u, v, w in orig_edges:
+        G.add_edge(u, v, weight=w)
+    
+    print("\nSolving Fractional LP...")
+    x_opt, y_opt, time_steps, obj_lp = solve_lp(n, G, demands, integer_mode=False)
+    print(f"LP Cost: {obj_lp:.2f}")
+    
+    data = {
+        "title": title,
+        "n": n,
+        "orig_edges": orig_edges,
+        "demands": demands,
+        "time_steps": time_steps,
+        "x_opt": x_opt,
+        "y_opt": y_opt,
+        "obj_lp": obj_lp,
+        "x_opt_int": None,  # Disabled Integer LP
+        "y_opt_int": None,
+        "obj_int": 0.0
+    }
+    
+    generate_latex(data, target_pdf)
+
+if __name__ == "__main__":
+    main()
